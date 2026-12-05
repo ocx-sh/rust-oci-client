@@ -1316,7 +1316,27 @@ impl Client {
         self.store_auth_if_needed(image.resolve_registry(), auth)
             .await;
 
-        self._pull_manifest_raw(image, accepted_media_types).await
+        self._pull_manifest_raw(image, accepted_media_types, None)
+            .await
+    }
+
+    /// [`Self::pull_manifest_raw`] that refuses a body past `max_bytes` while reading it.
+    ///
+    /// A declared `Content-Length` above the ceiling is refused before any byte is read, and the
+    /// stream is counted either way, so a registry streaming without a length cannot grow the
+    /// buffer past `max_bytes`. Over the ceiling is [`OciDistributionError::ResponseTooLargeError`].
+    pub async fn pull_manifest_raw_capped(
+        &self,
+        image: &Reference,
+        auth: &RegistryAuth,
+        accepted_media_types: &[&str],
+        max_bytes: u64,
+    ) -> Result<(bytes::Bytes, String)> {
+        self.store_auth_if_needed(image.resolve_registry(), auth)
+            .await;
+
+        self._pull_manifest_raw(image, accepted_media_types, Some(max_bytes))
+            .await
     }
 
     /// Pull a manifest from the remote OCI Distribution service.
@@ -1411,6 +1431,7 @@ impl Client {
         &self,
         image: &Reference,
         accepted_media_types: &[&str],
+        max_bytes: Option<u64>,
     ) -> Result<(bytes::Bytes, String)> {
         let url = self.to_v2_manifest_url(image);
         debug!("Pulling image manifest from {}", url);
@@ -1428,7 +1449,18 @@ impl Client {
         if status == reqwest::StatusCode::OK {
             validate_manifest_content_type(&headers, &final_url)?;
         }
-        let body = res.bytes().await?;
+        let body = match max_bytes {
+            Some(limit) if status == reqwest::StatusCode::OK => {
+                bytes::Bytes::from(read_body_bounded(res, &final_url, limit).await?)
+            }
+            // A non-200 body is the registry's answer, never a manifest: it is read up to the
+            // error-body floor (never past the caller's ceiling) and cut there, so the status is
+            // reported as itself and not as an oversize manifest.
+            Some(limit) => {
+                bytes::Bytes::from(read_body_truncated(res, limit.min(MAX_ERROR_BODY_BYTES)).await?)
+            }
+            None => res.bytes().await?,
+        };
 
         validate_registry_response(status, &body, &final_url)?;
 
@@ -1444,7 +1476,7 @@ impl Client {
     /// use the bearer token. Otherwise, this will attempt an anonymous pull.
     async fn _pull_manifest(&self, image: &Reference) -> Result<(OciManifest, String)> {
         let (body, digest) = self
-            ._pull_manifest_raw(image, MIME_TYPES_DISTRIBUTION_MANIFEST)
+            ._pull_manifest_raw(image, MIME_TYPES_DISTRIBUTION_MANIFEST, None)
             .await?;
 
         self.validate_image_manifest(&body).await?;
@@ -2642,6 +2674,12 @@ fn parse_range_end(header: &reqwest::header::HeaderValue) -> Option<usize> {
 /// above any real index and far below a memory-pressure event.
 const MAX_REFERRERS_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Largest buffer reserved before any body byte has arrived.
+const MAX_INITIAL_BODY_CAPACITY: u64 = 64 * 1024;
+
+/// Bytes of a non-200 manifest response kept for the error it is reported as.
+const MAX_ERROR_BODY_BYTES: u64 = 1024 * 1024;
+
 /// Descriptor-count ceiling on a referrers index.
 const MAX_REFERRERS_DESCRIPTORS: usize = 4096;
 
@@ -2663,10 +2701,7 @@ async fn read_body_bounded(response: Response, url: &str, limit: u64) -> Result<
         }
     }
 
-    // Sized from the hint only after it has been clamped, so a hostile
-    // Content-Length cannot drive the allocation.
-    let hint = response.content_length().unwrap_or(0).min(limit);
-    let mut body = Vec::with_capacity(hint as usize);
+    let mut body = Vec::with_capacity(initial_capacity(response.content_length(), limit));
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
@@ -2676,6 +2711,35 @@ async fn read_body_bounded(response: Response, url: &str, limit: u64) -> Result<
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Read a response body, stopping silently once `limit` bytes are held.
+///
+/// For a body only ever shown or parsed as an error message: a long one is cut, not refused.
+async fn read_body_truncated(response: Response, limit: u64) -> Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(initial_capacity(response.content_length(), limit));
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let room = (limit - body.len() as u64) as usize;
+        if chunk.len() >= room {
+            body.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Bytes reserved up front for a body of `declared` length under `limit`.
+///
+/// Neither the peer's `Content-Length` nor the caller's ceiling may size the allocation by
+/// itself: the buffer grows as bytes arrive, so a hostile length costs nothing it did not send.
+fn initial_capacity(declared: Option<u64>, limit: u64) -> usize {
+    declared
+        .unwrap_or(0)
+        .min(limit)
+        .min(MAX_INITIAL_BODY_CAPACITY) as usize
 }
 
 /// Query parameter names whose value is a credential in every scheme that uses
@@ -2807,12 +2871,10 @@ fn validate_registry_response(status: reqwest::StatusCode, body: &[u8], url: &st
             }
         }
         s => {
-            let text = std::str::from_utf8(body)?;
-
             Err(OciDistributionError::ServerError {
                 code: s.as_u16(),
                 url: url.to_string(),
-                message: text.to_string(),
+                message: String::from_utf8_lossy(body).into_owned(),
             })
         }
     }
@@ -3482,6 +3544,19 @@ impl TryFrom<&ChallengeRef<'_>> for BearerChallenge {
 
 #[cfg(test)]
 mod test {
+    #[rstest]
+    #[case::hostile_declared_length(Some(u64::MAX), u64::MAX, MAX_INITIAL_BODY_CAPACITY as usize)]
+    #[case::large_caller_cap(None, u64::MAX, 0)]
+    #[case::declared_under_cap(Some(100), 4096, 100)]
+    #[case::cap_under_declared(Some(5000), 4096, 4096)]
+    fn initial_capacity_is_bounded_independently_of_cap_and_length(
+        #[case] declared: Option<u64>,
+        #[case] limit: u64,
+        #[case] expected: usize,
+    ) {
+        assert_eq!(initial_capacity(declared, limit), expected);
+    }
+
     use super::*;
     use std::convert::TryFrom;
     use std::fs;
