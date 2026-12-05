@@ -1283,7 +1283,27 @@ impl Client {
         self.store_auth_if_needed(image.resolve_registry(), auth)
             .await;
 
-        self._pull_manifest_raw(image, accepted_media_types).await
+        self._pull_manifest_raw(image, accepted_media_types, None)
+            .await
+    }
+
+    /// [`Self::pull_manifest_raw`] that refuses a body past `max_bytes` while reading it.
+    ///
+    /// A declared `Content-Length` above the ceiling is refused before any byte is read, and the
+    /// stream is counted either way, so a registry streaming without a length cannot grow the
+    /// buffer past `max_bytes`. Over the ceiling is [`OciDistributionError::ResponseTooLargeError`].
+    pub async fn pull_manifest_raw_capped(
+        &self,
+        image: &Reference,
+        auth: &RegistryAuth,
+        accepted_media_types: &[&str],
+        max_bytes: u64,
+    ) -> Result<(bytes::Bytes, String)> {
+        self.store_auth_if_needed(image.resolve_registry(), auth)
+            .await;
+
+        self._pull_manifest_raw(image, accepted_media_types, Some(max_bytes))
+            .await
     }
 
     /// Pull a manifest from the remote OCI Distribution service.
@@ -1378,6 +1398,7 @@ impl Client {
         &self,
         image: &Reference,
         accepted_media_types: &[&str],
+        max_bytes: Option<u64>,
     ) -> Result<(bytes::Bytes, String)> {
         let url = self.to_v2_manifest_url(image);
         debug!("Pulling image manifest from {}", url);
@@ -1395,7 +1416,18 @@ impl Client {
         if status == reqwest::StatusCode::OK {
             validate_manifest_content_type(&headers, &final_url)?;
         }
-        let body = res.bytes().await?;
+        let body = match max_bytes {
+            // An error envelope is never a manifest: it keeps a floor so a large HTML 404 still reads as one.
+            Some(limit) => {
+                let limit = if status == reqwest::StatusCode::OK {
+                    limit
+                } else {
+                    limit.max(1024 * 1024)
+                };
+                bytes::Bytes::from(read_body_bounded(res, &final_url, limit).await?)
+            }
+            None => res.bytes().await?,
+        };
 
         validate_registry_response(status, &body, &final_url)?;
 
@@ -1411,7 +1443,7 @@ impl Client {
     /// use the bearer token. Otherwise, this will attempt an anonymous pull.
     async fn _pull_manifest(&self, image: &Reference) -> Result<(OciManifest, String)> {
         let (body, digest) = self
-            ._pull_manifest_raw(image, MIME_TYPES_DISTRIBUTION_MANIFEST)
+            ._pull_manifest_raw(image, MIME_TYPES_DISTRIBUTION_MANIFEST, None)
             .await?;
 
         self.validate_image_manifest(&body).await?;
